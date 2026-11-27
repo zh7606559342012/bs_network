@@ -183,7 +183,12 @@ def compute_single_station(
     hourly = hourly.copy()
     hourly["date"] = hourly["hour"].dt.date
     all_dates = sorted(hourly["date"].unique())
-    latest_date = all_dates[-1]
+    # current 取最后一个完整日（最晚那天的前一天）：凌晨 2 点跑时最晚那天
+    # 只有头 2 个小时，直接算它每天只剩 1~2 个小时打分，单小时噪音决定全天
+    # 分数；改算前一天完整 24 小时。数据只有 1 天时退回最晚那天（随后的
+    # 3 天门槛仍会判 Insufficient）。history 仍取 current 之前的日子，
+    # 最晚那天未满的数据不进 history。
+    latest_date = all_dates[-2] if len(all_dates) >= 2 else all_dates[-1]
 
     current = hourly[hourly["date"] == latest_date].copy()
     history = hourly[hourly["date"] < latest_date].copy()
