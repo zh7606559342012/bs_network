@@ -1,3 +1,9 @@
+# [zh] fix: 修复单次超时 / 恢复日误报 (2026-12-03)
+#  A. RTT 特征只用成功小时历史；当前小时全失败、或成功历史不足 3 个样本时，RTT 特征不计分
+#  B. 丢包只算恶化（恢复不计分）且需持续（相邻小时也有丢包才计分）
+#  C. 上报的 max_change_ratio 封顶 1000.0（仅显示，不影响打分）
+#  D. 变化率保底（45/60/75）需 |cur-hist_mean|>=10ms；RTT hist_std 下限 2.0ms
+# 验证：25042693 55.4->19.2、25139657 62.1->23.7、25139247 82.0->0.0，5633 真故障 55.0 不变照告警
 # app/modules/anomaly.py
 import re
 import math
@@ -234,6 +240,9 @@ def compute_single_station(
         if not history.empty else {}
     )
 
+    # 当天各钟点的丢包率（用于“持续丢包”判断：单次超时不算）
+    cur_loss_by_hod = {int(r["hour"].hour): float(r["loss_rate"]) for _, r in current.iterrows()}
+
     AnomalyThreshold = 60.0
     WarningThreshold = 40.0
     ChangeThreshold = 0.30
@@ -261,7 +270,16 @@ def compute_single_station(
         contribs = {}
 
         for feat in ("rtt_mean", "rtt_p95", "loss_rate"):
-            vals = hist[feat].astype(float).values
+            # 失败小时没有真实时延：RTT 特征只用成功小时的历史；
+            # 当前小时全失败、或成功历史不足 3 个样本时，RTT 特征不计分
+            if feat != "loss_rate":
+                hist_f = hist[hist["ok_count"] > 0]
+                if len(hist_f) < 3 or int(cur["ok_count"]) == 0:
+                    contribs[feat] = 0.0
+                    continue
+            else:
+                hist_f = hist
+            vals = hist_f[feat].astype(float).values
             cur_val = float(cur[feat])
 
             hist_mean = float(np.mean(vals)) if len(vals) else 0.0
@@ -271,6 +289,18 @@ def compute_single_station(
             if feat == "loss_rate":
                 hist_std = max(hist_std, 0.02)
                 hist_p95_safe = max(hist_p95, 0.02)
+                # 丢包只算恶化：当前丢包低于历史均值是恢复，不是异常
+                if cur_val <= hist_mean:
+                    contribs[feat] = 0.0
+                    continue
+                # 单次超时不算：每小时只有 1 次 ping 时丢包率非 0 即 1，
+                # 只有相邻小时也有丢包才计分
+                if cur_val > 0:
+                    prev_loss = cur_loss_by_hod.get(hod - 1, 0.0)
+                    next_loss = cur_loss_by_hod.get(hod + 1, 0.0)
+                    if prev_loss <= 0 and next_loss <= 0:
+                        contribs[feat] = 0.0
+                        continue
                 z = abs(cur_val - hist_mean) / hist_std
                 percent_score = max(0.0, (cur_val - hist_p95_safe) / (hist_p95_safe + 1e-6))
                 percent_score = min(percent_score, 3.0)
@@ -283,7 +313,7 @@ def compute_single_station(
                     score = min(100.0, score + 10)
             else:
                 # RTT：双向波动都计分（变好/变差都算跳变）
-                hist_std = max(hist_std, hist_mean * 0.05 + 1e-6)
+                hist_std = max(hist_std, hist_mean * 0.05 + 1e-6, 2.0)
                 change = abs(cur_val - hist_mean) / (hist_mean + 1e-6)
                 if feat == "rtt_mean":
                     this_max_change = change
@@ -297,12 +327,14 @@ def compute_single_station(
 
                 # ---- 大相对跳变加分（双向）----
                 # 30% / 50% / 80% 三档，保证「大跳变」能进关注甚至重大
-                if change >= 0.80:
-                    score = max(score, 75.0)
-                elif change >= 0.50:
-                    score = max(score, 60.0)
-                elif change >= 0.30:
-                    score = max(score, 45.0)
+                # 变化率保底只在绝对变化够大时才触发：10ms 量级下几毫秒的抖动不触发
+                if abs(cur_val - hist_mean) >= 10.0:
+                    if change >= 0.80:
+                        score = max(score, 75.0)
+                    elif change >= 0.50:
+                        score = max(score, 60.0)
+                    elif change >= 0.30:
+                        score = max(score, 45.0)
 
                 # ---- 安全区：只限制「小波动」，不压制「大跳变」----
                 # 绝对值仍很低且相对变化不大时，才封顶，避免正常抖动误报
@@ -366,7 +398,7 @@ def compute_single_station(
         alert_level=alert,
         rtt_mean=round(current_rtt, 2),
         baseline_rtt=round(baseline, 2),
-        max_change_ratio=round(max_change * 100, 1),
+        max_change_ratio=min(round(max_change * 100, 1), 1000.0),
         rtt_contrib=contribs.get("rtt_mean", 0),
         rtt_p95_contrib=contribs.get("rtt_p95", 0),
         loss_contrib=contribs.get("loss_rate", 0),
