@@ -4,6 +4,12 @@
 #  C. 上报的 max_change_ratio 封顶 1000.0（仅显示，不影响打分）
 #  D. 变化率保底（45/60/75）需 |cur-hist_mean|>=10ms；RTT hist_std 下限 2.0ms
 # 验证：25042693 55.4->19.2、25139657 62.1->23.7、25139247 82.0->0.0，5633 真故障 55.0 不变照告警
+# [zh] fix: 修复持续时延劣化漏报 (2026-12-11，25040300 时延 2037ms 只打 41.2 不告警)
+#  E. 基线改中位数 + MAD 稳健标准差：异常日混进历史不再污染基线
+#     （原均值/标准差下同小时历史 [10,11,2037] 均值 686、std 1170，z 只剩 1.15）
+#  F. 绝对时延兜底：当天连续 >=6 小时 rtt_mean>=1000ms 直接 100 分告警，
+#     不依赖相对偏离、不受历史样本门槛限制（纯时延无丢包时保底 75x0.55=41.25
+#     天然过不了 50 分告警线，2000ms 这种量级必须有绝对规则）
 # app/modules/anomaly.py
 import re
 import math
@@ -21,6 +27,12 @@ from app.core.database import BaseStationCache, CacheMutex
 from app.modules.alarm import send_alarm
 from app.schemas.alarm import AlarmType, AlarmParam
 from app.core.loop import get_main_loop
+
+# 绝对时延兜底：当天连续这么多小时 rtt_mean 超过阈值，直接满分告警。
+# 纯时延无丢包时相对打分上限是保底 75x(0.30+0.25)=41.25，过不了 50 分
+# 告警线；>=1000ms 已是业务不可用量级，不该再靠相对偏离判断。
+ABS_RTT_THRESHOLD_MS = 1000.0
+ABS_RTT_CONSECUTIVE_HOURS = 6
 
 # ====================== 结果对象（上报/落盘仍用） ======================
 class AnomalyResult:
@@ -204,6 +216,26 @@ def compute_single_station(
         vals = current.loc[current["ok_count"] > 0, "rtt_mean"]
         return float(vals.mean()) if len(vals) else 0.0
 
+    # 绝对时延兜底（先于历史门槛）：持续超阈值直接告警，
+    # 历史不足/基线污染都不影响这条规则。
+    high_rtt_hours = check_continuous_high_rtt(current)
+    if high_rtt_hours >= ABS_RTT_CONSECUTIVE_HOURS:
+        base_vals = history.loc[history["ok_count"] > 0, "rtt_mean"]
+        return AnomalyResult(
+            station_id=station_id,
+            date=latest_date.strftime("%Y-%m-%d"),
+            anomaly_score=100.0,
+            alert_level=(
+                f"rtt sustained above {ABS_RTT_THRESHOLD_MS:.0f}ms "
+                f"for {high_rtt_hours} consecutive hours."
+            ),
+            rtt_mean=round(_cur_rtt(), 2),
+            baseline_rtt=round(float(base_vals.median()), 2) if len(base_vals) else 0.0,
+            max_change_ratio=100.0,
+            data_points=int(current["total_count"].sum()),
+            history_days=int(unique_hist_days),
+        )
+
     # 历史不足 3 天
     if unique_hist_days < 3:
         return AnomalyResult(
@@ -282,8 +314,15 @@ def compute_single_station(
             vals = hist_f[feat].astype(float).values
             cur_val = float(cur[feat])
 
-            hist_mean = float(np.mean(vals)) if len(vals) else 0.0
-            hist_std = float(np.std(vals, ddof=1)) if len(vals) >= 2 else 0.0
+            # 基线用中位数 + MAD 稳健标准差，不用均值/标准差：
+            # 异常持续到第二天会混进历史，均值和 std 被一起拉爆，
+            # z 分数失效、分数被压到告警线以下（25040300 实测）。
+            # 中位数对少量异常样本不敏感，基线保持在正常水平。
+            hist_mean = float(np.median(vals)) if len(vals) else 0.0
+            if len(vals) >= 2:
+                hist_std = float(np.median(np.abs(vals - hist_mean))) * 1.4826
+            else:
+                hist_std = 0.0
             hist_p95 = float(np.percentile(vals, 95)) if len(vals) else 0.0
 
             if feat == "loss_rate":
@@ -382,7 +421,7 @@ def compute_single_station(
 
     current_rtt = _cur_rtt()
     base_vals = history.loc[history["ok_count"] > 0, "rtt_mean"]
-    baseline = float(base_vals.mean()) if len(base_vals) else 0.0
+    baseline = float(base_vals.median()) if len(base_vals) else 0.0
 
     if max_change > ChangeThreshold and score >= AnomalyThreshold:
         alert = "重大突变"
@@ -406,6 +445,25 @@ def compute_single_station(
         history_days=int(unique_hist_days),
         continuous_fail_hours=continuous_fail,
     )
+
+def check_continuous_high_rtt(current: pd.DataFrame) -> int:
+    """当天 rtt_mean 连续超过绝对阈值的最长小时数（缺小时/失败小时中断）。"""
+    if current is None or current.empty:
+        return 0
+    best = run = 0
+    prev_hour = None
+    for _, row in current.sort_values("hour").iterrows():
+        high = int(row["ok_count"]) > 0 and float(row["rtt_mean"]) >= ABS_RTT_THRESHOLD_MS
+        contiguous = prev_hour is not None and (row["hour"] - prev_hour) == pd.Timedelta(hours=1)
+        if high and (run == 0 or contiguous):
+            run += 1
+        elif high:
+            run = 1
+        else:
+            run = 0
+        prev_hour = row["hour"]
+        best = max(best, run)
+    return best
 
 def check_continuous_fail(station_id: int, df: pd.DataFrame, hours: int = 12) -> int:
     """最近 N 小时是否全部失败，返回连续失败小时数"""
