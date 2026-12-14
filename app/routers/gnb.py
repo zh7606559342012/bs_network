@@ -163,7 +163,11 @@ async def handler_get_gnb_count(rds: redis.Redis = Depends(get_redis)):
 
 
 @router.get("/anomaly")
-async def handler_get_latest_anomaly(rds: redis.Redis = Depends(get_redis)):
+async def handler_get_latest_anomaly(
+        page: int = Query(1, ge=1, description="页码"),
+        page_size: int = Query(10, ge=1, le=1000, description="每页数量"),
+        rds: redis.Redis = Depends(get_redis)
+):
     """最新一期异常检测结果：解析凌晨2点生成的 anomaly_YYYYMMDD.csv，
     只返回基站 id / ip / 分数 / 时间（ip 从 Redis bs:{id} 取，取不到为空）。
     供 nat_cp_control 转发网页点击网关后的查询。"""
@@ -172,7 +176,8 @@ async def handler_get_latest_anomaly(rds: redis.Redis = Depends(get_redis)):
     if not files:
         return GnbResponse(
             timeStamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            data={"date": "", "list": [], "total": 0},
+            data={"date": "", "list": [], "total": 0,
+                  "page": page, "page_size": page_size, "total_pages": 0},
         )
     latest = files[-1]
     try:
@@ -210,13 +215,18 @@ async def handler_get_latest_anomaly(rds: redis.Redis = Depends(get_redis)):
             "score": score,
             "date": row.get("date", ""),
         })
-    # 分数高的排前面，网页上先看到异常的
+    # 分数高的排前面，网页上先看到异常的；分页在排序之后切
     items.sort(key=lambda x: x["score"], reverse=True)
+    total = len(items)
+    start = (page - 1) * page_size
     return GnbResponse(
         timeStamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         data={
             "date": items[0]["date"] if items else "",
-            "list": items,
-            "total": len(items),
+            "list": items[start:start + page_size],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": (total + page_size - 1) // page_size if total > 0 else 0,
         },
     )
