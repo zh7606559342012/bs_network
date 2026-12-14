@@ -1,7 +1,11 @@
+import csv
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from typing import List, Optional
 from datetime import datetime
+from app.core.config import settings
 from app.core.logger import log
 from app.core.database import get_redis
 import redis
@@ -143,3 +147,76 @@ async def handler_get_gnb_list(
     except Exception as e:
         log.error(f"查询基站列表失败: {e}")
         raise HTTPException(status_code=500, detail=f"Query failed: {str(e)}")
+
+@router.get("/count")
+async def handler_get_gnb_count(rds: redis.Redis = Depends(get_redis)):
+    """基站总数：Redis 里 bs:* 的数量（供 nat_cp_control 转发网页查询）。"""
+    try:
+        count = sum(1 for _ in rds.scan_iter(match="bs:*"))
+    except Exception as e:
+        log.error(f"查询基站数量失败: {e}")
+        raise HTTPException(status_code=500, detail=f"Query failed: {str(e)}")
+    return GnbResponse(
+        timeStamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        data={"count": count},
+    )
+
+
+@router.get("/anomaly")
+async def handler_get_latest_anomaly(rds: redis.Redis = Depends(get_redis)):
+    """最新一期异常检测结果：解析凌晨2点生成的 anomaly_YYYYMMDD.csv，
+    只返回基站 id / ip / 分数 / 时间（ip 从 Redis bs:{id} 取，取不到为空）。
+    供 nat_cp_control 转发网页点击网关后的查询。"""
+    log_dir = Path(settings.log.log_path)
+    files = sorted(log_dir.glob("anomaly_*.csv"))
+    if not files:
+        return GnbResponse(
+            timeStamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            data={"date": "", "list": [], "total": 0},
+        )
+    latest = files[-1]
+    try:
+        with latest.open(newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+    except Exception as e:
+        log.error(f"读取异常结果文件失败 {latest}: {e}")
+        raise HTTPException(status_code=500, detail=f"Read failed: {str(e)}")
+
+    # 批量取 ip，避免逐个往返 Redis
+    ips = {}
+    try:
+        pipe = rds.pipeline()
+        for row in rows:
+            pipe.hget(f"bs:{row.get('station_id', '')}", "ip")
+        for row, ip in zip(rows, pipe.execute()):
+            ips[row.get("station_id", "")] = ip or ""
+    except Exception as e:
+        log.warning(f"从 Redis 取基站 ip 失败，ip 置空: {e}")
+
+    items = []
+    for row in rows:
+        sid = row.get("station_id", "")
+        try:
+            station_id = int(float(sid))
+        except (TypeError, ValueError):
+            station_id = sid
+        try:
+            score = float(row.get("anomaly_score") or 0)
+        except (TypeError, ValueError):
+            score = 0.0
+        items.append({
+            "station_id": station_id,
+            "ip": ips.get(sid, ""),
+            "score": score,
+            "date": row.get("date", ""),
+        })
+    # 分数高的排前面，网页上先看到异常的
+    items.sort(key=lambda x: x["score"], reverse=True)
+    return GnbResponse(
+        timeStamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        data={
+            "date": items[0]["date"] if items else "",
+            "list": items,
+            "total": len(items),
+        },
+    )
