@@ -550,7 +550,7 @@ def fetch_last_n_days_data(days: int = 7) -> pd.DataFrame:
 
     df = pd.concat(frames, ignore_index=True)
     # 压缩内存
-    df["station_id"] = df["station_id"].astype("int32")
+    df["station_id"] = df["station_id"].astype("int64")
     df["rtt"] = df["rtt"].astype("float32")
     df["is_ok"] = df["is_ok"].astype("bool")
     log.info(
